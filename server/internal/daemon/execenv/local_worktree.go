@@ -325,7 +325,7 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 	return prepareLocalWorktree(context.Background(), params, logger)
 }
 
-func prepareLocalWorktree(ctx context.Context, params LocalWorktreeParams, logger *slog.Logger) (*LocalWorktree, error) {
+func prepareLocalWorktree(ctx context.Context, params LocalWorktreeParams, logger *slog.Logger) (_ *LocalWorktree, prepareErr error) {
 	if params.LocalPath == "" {
 		return nil, errors.New("execenv: local worktree requires a local path")
 	}
@@ -451,12 +451,17 @@ func prepareLocalWorktree(ctx context.Context, params LocalWorktreeParams, logge
 	// created it — a continued branch carries earlier turns' work, and dropping
 	// it because THIS turn could not start would destroy the very thing the
 	// task was meant to build on.
-	rollback := func() {
-		removeLocalWorktreeDir(gitRoot, worktreePath, logger)
-		if createdBranch {
-			dropBranch(gitRoot, actualBranch, logger)
+	defer func() {
+		if prepareErr == nil {
+			return
 		}
-	}
+		// The Git command has returned and its subprocess tree has stopped.
+		// Spend the reserved cleanup time while this task still owns the repo lock.
+		rollback := *wt
+		rollback.createdBranch = createdBranch && !(plan.reset && actualBranch == plan.name)
+		prepareErr = errors.Join(prepareErr, rollback.rollbackPrepare())
+	}()
+	git := localWorktreeGit{ctx: ctx}
 
 	// Replay the user's directory into the worktree.
 	//
@@ -464,9 +469,8 @@ func prepareLocalWorktree(ctx context.Context, params LocalWorktreeParams, logge
 	// in. A continued branch already carries the snapshot the previous turn
 	// recorded, and the agent's commits sit on top of it, so only what the user
 	// changed after that is new information there.
-	replay, replayErr := replayUserState(worktreePath, plan, userState, logger)
+	replay, replayErr := git.replayUserState(worktreePath, plan, userState, logger)
 	if replayErr != nil {
-		rollback()
 		return nil, replayErr
 	}
 	wt.ReplayConflicts = replay.conflicts
@@ -475,7 +479,10 @@ func prepareLocalWorktree(ctx context.Context, params LocalWorktreeParams, logge
 	wt.snapshotPending = len(replay.conflicts) > 0
 	// Whether the user has uncommitted work at all — replayed by this turn or
 	// already carried by the branch it continued.
-	_, diffErr := runGit(gitRoot, "diff", "--quiet", headSHA, userState)
+	_, diffErr := git.runGit(gitRoot, "diff", "--quiet", headSHA, userState)
+	if errors.Is(diffErr, context.Canceled) || errors.Is(diffErr, context.DeadlineExceeded) {
+		return nil, diffErr
+	}
 	wt.DirtyBaseCaptured = diffErr != nil
 
 	// Commit the replayed state as a baseline so "did this task change
@@ -490,10 +497,9 @@ func prepareLocalWorktree(ctx context.Context, params LocalWorktreeParams, logge
 	// entries cannot be committed without committing conflict markers, and the
 	// agent has not had its turn at them yet.
 	if len(replay.conflicts) == 0 {
-		dirty, dirtyErr := worktreeIsDirty(worktreePath)
+		dirty, dirtyErr := git.worktreeIsDirty(worktreePath)
 		if dirtyErr != nil {
-			rollback()
-			return nil, fmt.Errorf("execenv: could not inspect the prepared worktree for %q: %w", gitRoot, dirtyErr)
+			return nil, fmt.Errorf("execenv: could not inspect the prepared worktree: %w", dirtyErr)
 		}
 		// A branch this prepare created gets its baseline even when there was
 		// nothing to replay. Two things need it. The empty case is the one that
@@ -503,13 +509,12 @@ func prepareLocalWorktree(ctx context.Context, params LocalWorktreeParams, logge
 		// themselves. And `git diff <baseline>..<branch>` is then the agent's
 		// work on every branch, not only on the ones that started dirty.
 		if dirty || !plan.continues {
-			baseline, baseErr := commitBaseline(worktreePath, plan.continues, dirty)
+			baseline, baseErr := git.commitBaseline(worktreePath, plan.continues, dirty)
 			if baseErr != nil {
 				// Without a baseline the task cannot tell the user's work from the
 				// agent's, so it would later commit the user's files as if the agent
 				// had produced them. Refuse rather than deliver a misleading branch.
-				rollback()
-				return nil, fmt.Errorf("execenv: could not record a baseline commit for the replayed state of %q: %w", gitRoot, baseErr)
+				return nil, fmt.Errorf("execenv: could not record a baseline commit for the replayed state: %w", baseErr)
 			}
 			// The branch now stands on a commit that carries this turn's snapshot,
 			// and everything downstream measures the delivery against it.
@@ -519,9 +524,14 @@ func prepareLocalWorktree(ctx context.Context, params LocalWorktreeParams, logge
 		// owner, which is what lets the next task prove this branch is its own
 		// before continuing it. Recorded here as well as at Finalize so a turn
 		// that never reaches Finalize still leaves the branch identifiable.
-		if err := wt.recordState(wt.BaseCommit, logger); err != nil && logger != nil {
-			logger.Warn("execenv: could not record the task branch before the run (non-fatal; Finalize records the delivered tip)",
-				"branch", wt.Branch, "error", err)
+		if err := wt.recordStateWithGit(git, wt.BaseCommit, logger); err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			if logger != nil {
+				logger.Warn("execenv: could not record the task branch before the run (non-fatal; Finalize records the delivered tip)",
+					"branch", wt.Branch, "error", err)
+			}
 		}
 	}
 
@@ -555,7 +565,6 @@ func prepareLocalWorktree(ctx context.Context, params LocalWorktreeParams, logge
 	}
 
 	if err := ctx.Err(); err != nil {
-		rollback()
 		return nil, fmt.Errorf("execenv: finish preparing local worktree: %w", worktreePrepareCause(err))
 	}
 
@@ -873,7 +882,7 @@ func (w *LocalWorktree) AbortWithReason(err error) {
 // and that is the point: it is the branch's first commit of its own, the thing
 // that makes it distinguishable later from a branch the user creates at the
 // same place — see LocalWorktree.BaseCommit.
-func commitBaseline(worktreePath string, continued, dirty bool) (string, error) {
+func (git localWorktreeGit) commitBaseline(worktreePath string, continued, dirty bool) (string, error) {
 	message := "chore(agent): baseline — uncommitted work from the local directory"
 	switch {
 	case continued:
@@ -881,10 +890,10 @@ func commitBaseline(worktreePath string, continued, dirty bool) (string, error) 
 	case !dirty:
 		message = "chore(agent): baseline — the task worktree started here"
 	}
-	if _, err := commitEverything(worktreePath, message, !dirty); err != nil {
+	if _, err := git.commitEverything(worktreePath, message, !dirty); err != nil {
 		return "", err
 	}
-	tip, err := runGitTrimmed(worktreePath, "rev-parse", "--verify", "HEAD")
+	tip, err := git.runGitTrimmed(worktreePath, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("resolve baseline commit: %w", err)
 	}
@@ -1058,7 +1067,11 @@ func deleteLeftoverRefs(gitRoot, branch string, logger *slog.Logger) {
 // commit" case and (false, err) for a real failure — the distinction callers
 // need to decide whether the tree is safe to discard.
 func commitEverything(worktreePath, message string, allowEmpty bool) (bool, error) {
-	if out, err := runGit(worktreePath, "add", "-A"); err != nil {
+	return (localWorktreeGit{}).commitEverything(worktreePath, message, allowEmpty)
+}
+
+func (git localWorktreeGit) commitEverything(worktreePath, message string, allowEmpty bool) (bool, error) {
+	if out, err := git.runGit(worktreePath, "add", "-A"); err != nil {
 		return false, fmt.Errorf("git add: %s: %w", strings.TrimSpace(out), err)
 	}
 	// --no-verify: the user's commit hooks are written for the user's own
@@ -1066,12 +1079,12 @@ func commitEverything(worktreePath, message string, allowEmpty bool) (bool, erro
 	// failure here would mean losing the agent's work to save a lint run. Note
 	// it does NOT disable commit.gpgSign, which is why the caller has to treat
 	// a commit failure as "keep the worktree" rather than a warning.
-	args := append(commitIdentityArgs(worktreePath), "commit", "--no-verify")
+	args := append(git.commitIdentityArgs(worktreePath), "commit", "--no-verify")
 	if allowEmpty {
 		args = append(args, "--allow-empty")
 	}
 	args = append(args, "-m", message)
-	if out, err := runGit(worktreePath, args...); err != nil {
+	if out, err := git.runGit(worktreePath, args...); err != nil {
 		if strings.Contains(out, "nothing to commit") {
 			return false, nil
 		}
@@ -1084,7 +1097,11 @@ func commitEverything(worktreePath, message string, allowEmpty bool) (bool, erro
 // already have one. A repo with user.email configured keeps it, so commits
 // still look like they came from the user's own setup.
 func commitIdentityArgs(dir string) []string {
-	if email, err := runGitTrimmed(dir, "config", "user.email"); err == nil && email != "" {
+	return (localWorktreeGit{}).commitIdentityArgs(dir)
+}
+
+func (git localWorktreeGit) commitIdentityArgs(dir string) []string {
+	if email, err := git.runGitTrimmed(dir, "config", "user.email"); err == nil && email != "" {
 		return nil
 	}
 	return []string{
@@ -1094,7 +1111,11 @@ func commitIdentityArgs(dir string) []string {
 }
 
 func worktreeIsDirty(worktreePath string) (bool, error) {
-	out, err := runGit(worktreePath, "status", "--porcelain")
+	return (localWorktreeGit{}).worktreeIsDirty(worktreePath)
+}
+
+func (git localWorktreeGit) worktreeIsDirty(worktreePath string) (bool, error) {
+	out, err := git.runGit(worktreePath, "status", "--porcelain")
 	if err != nil {
 		return false, fmt.Errorf("git status: %s: %w", strings.TrimSpace(out), err)
 	}
@@ -1388,16 +1409,20 @@ type branchRecord struct {
 // means a branch that moved in that window simply fails the ancestor test next
 // time, which is the safe direction.
 func writeBranchRecord(gitRoot, branch, userState, checkpoint string, owner branchOwner) (string, error) {
+	return (localWorktreeGit{}).writeBranchRecord(gitRoot, branch, userState, checkpoint, owner)
+}
+
+func (git localWorktreeGit) writeBranchRecord(gitRoot, branch, userState, checkpoint string, owner branchOwner) (string, error) {
 	if checkpoint == "" {
 		return "", fmt.Errorf("no checkpoint to record for branch %s", branch)
 	}
-	args := append(commitIdentityArgs(gitRoot), "commit-tree", userState+"^{tree}",
+	args := append(git.commitIdentityArgs(gitRoot), "commit-tree", userState+"^{tree}",
 		"-p", userState, "-p", checkpoint, "-m", branchRecordMessage(owner))
-	record, err := runGitTrimmed(gitRoot, args...)
+	record, err := git.runGitTrimmed(gitRoot, args...)
 	if err != nil {
 		return "", fmt.Errorf("git commit-tree: %w", err)
 	}
-	if out, err := runGit(gitRoot, "update-ref", userStateRef(branch), record); err != nil {
+	if out, err := git.runGit(gitRoot, "update-ref", userStateRef(branch), record); err != nil {
 		return "", fmt.Errorf("git update-ref: %s: %w", strings.TrimSpace(out), err)
 	}
 	return record, nil
@@ -1625,15 +1650,7 @@ func addLocalWorktree(ctx context.Context, gitRoot, worktreePath string, plan ta
 		// Preserve branch refs: an interrupted -B may have used an existing
 		// branch, and a newly created ref alone does not prove ownership.
 		interrupted := worktreeAddInterrupted(out, ctx.Err())
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if _, cleanupErr := runWorktreeGit(cleanupCtx, gitRoot, "worktree", "remove", "--force", "--force", worktreePath); cleanupErr != nil {
-			// Git may have already removed its registration itself.
-			if _, statErr := os.Lstat(worktreePath); !errors.Is(statErr, os.ErrNotExist) {
-				return "", fmt.Errorf("%w (could not remove the partial checkout)", interrupted)
-			}
-		}
-		return "", interrupted
+		return "", errors.Join(interrupted, (&LocalWorktree{GitRoot: gitRoot, Path: worktreePath}).rollbackPrepare())
 	}
 	var args []string
 	switch {
@@ -1706,10 +1723,113 @@ func worktreeAddInterrupted(output string, err error) error {
 	return fmt.Errorf("execenv: git worktree add: %w%s", worktreePrepareCause(err), detail)
 }
 
-// runWorktreeGit owns the checkout subprocess tree, including Git's reset,
-// hooks and filters. Wait for termination before touching the partial checkout.
+// rollbackPrepare removes only this task's checkout. The caller holds the
+// repository lock. A continued branch carries earlier runs and is preserved.
+func (w *LocalWorktree) rollbackPrepare() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	git := localWorktreeGit{ctx: ctx}
+	if _, err := worktreemat.UnlinkMaterializedLinksContext(ctx, w.Path); err != nil {
+		return errors.New("execenv: could not unlink shared paths from the partial checkout")
+	}
+	_, removeErr := git.runGit(w.GitRoot, "worktree", "remove", "--force", "--force", w.Path)
+	_, statErr := os.Lstat(w.Path)
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return errors.New("execenv: could not remove the partial checkout")
+	}
+	if removeErr != nil {
+		// Git may already have removed the checkout itself. Verify that
+		// its registration also disappeared.
+		dir := filepath.Dir(w.Path)
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = resolved
+		}
+		path := filepath.ToSlash(filepath.Join(dir, filepath.Base(w.Path)))
+		list, listErr := git.runGitStdout(w.GitRoot, "worktree", "list", "--porcelain", "-z")
+		if listErr != nil || strings.Contains("\x00"+list+"\x00", "\x00worktree "+path+"\x00") {
+			return errors.New("execenv: could not unregister the partial checkout")
+		}
+	}
+	if w.createdBranch {
+		if _, err := git.runGit(w.GitRoot, "branch", "-D", w.Branch); err != nil {
+			return errors.New("execenv: could not remove the interrupted prepare's branch")
+		}
+		if _, err := git.runGit(w.GitRoot, "update-ref", "-d", userStateRef(w.Branch)); err != nil {
+			return errors.New("execenv: could not remove the interrupted prepare's branch record")
+		}
+	}
+	return nil
+}
+
+// localWorktreeGit inherits the prepare context while keeping the usual limit
+// on each Git call. The zero value keeps the existing behavior for callers
+// outside prepare. Only worktree add can use the full remaining deadline.
+type localWorktreeGit struct {
+	ctx context.Context
+}
+
+func (git localWorktreeGit) runGit(dir string, args ...string) (string, error) {
+	return git.runGitEnv(dir, nil, args...)
+}
+
+func (git localWorktreeGit) runGitEnv(dir string, env []string, args ...string) (string, error) {
+	if git.ctx == nil {
+		return runGitEnv(dir, env, args...)
+	}
+	return git.run(dir, env, false, args...)
+}
+
+func (git localWorktreeGit) runGitStdout(dir string, args ...string) (string, error) {
+	if git.ctx == nil {
+		return runGitStdout(dir, args...)
+	}
+	return git.run(dir, nil, true, args...)
+}
+
+func (git localWorktreeGit) runGitTrimmed(dir string, args ...string) (string, error) {
+	out, err := git.runGitStdout(dir, args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+func (git localWorktreeGit) runGitTrimmedEnv(dir string, env []string, args ...string) (string, error) {
+	out, err := git.runGitEnv(dir, env, args...)
+	if err != nil {
+		if detail := strings.TrimSpace(out); detail != "" {
+			err = fmt.Errorf("%s: %w", detail, err)
+		}
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+func (git localWorktreeGit) run(dir string, env []string, stdoutOnly bool, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(git.ctx, gitTimeout)
+	defer cancel()
+	out, err := runWorktreeGitCommand(ctx, dir, env, stdoutOnly, args...)
+	if cause := git.ctx.Err(); cause != nil {
+		// Commands can print private paths or arbitrary data from hooks.
+		return "", fmt.Errorf("git %s: %w", args[0], worktreePrepareCause(cause))
+	}
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("git %s exceeded its %s timeout", args[0], gitTimeout)
+	}
+	return out, err
+}
+
 func runWorktreeGit(ctx context.Context, dir string, args ...string) (string, error) {
+	return runWorktreeGitCommand(ctx, dir, nil, false, args...)
+}
+
+// runWorktreeGitCommand owns Git's reset, hooks and filter processes and
+// finishes stopping the tree before the caller can remove the checkout.
+func runWorktreeGitCommand(ctx context.Context, dir string, env []string, stdoutOnly bool, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	controller, err := newPreparationProcessController(cmd)
 	if err != nil {
 		return "", err
@@ -1717,9 +1837,12 @@ func runWorktreeGit(ctx context.Context, dir string, args ...string) (string, er
 	defer controller.close()
 	cmd.Cancel = func() error { return controller.stop(cmd) }
 	cmd.WaitDelay = time.Second
-	var output strings.Builder
+	var output, stderr strings.Builder
 	cmd.Stdout = &output
 	cmd.Stderr = &output
+	if stdoutOnly {
+		cmd.Stderr = &stderr
+	}
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
@@ -1728,8 +1851,11 @@ func runWorktreeGit(ctx context.Context, dir string, args ...string) (string, er
 		_ = cmd.Wait()
 		return output.String(), errors.Join(err, controller.finish())
 	}
-	err = cmd.Wait()
-	return output.String(), errors.Join(err, controller.finish())
+	err = errors.Join(cmd.Wait(), controller.finish())
+	if detail := strings.TrimSpace(stderr.String()); err != nil && detail != "" {
+		err = fmt.Errorf("%s: %w", detail, err)
+	}
+	return output.String(), err
 }
 
 // maxFallbackBranchAttempts caps how many fallback names addLocalWorktree tries
@@ -1779,11 +1905,11 @@ type replayResult struct {
 // the user's newer edit survives. Dropping it would lose that edit twice over:
 // once from this turn's tree, and again from every later turn, because the
 // snapshot would advance past a change the branch never took.
-func replayUserState(worktreePath string, plan taskBranchPlan, snapshot string, logger *slog.Logger) (replayResult, error) {
+func (git localWorktreeGit) replayUserState(worktreePath string, plan taskBranchPlan, snapshot string, logger *slog.Logger) (replayResult, error) {
 	carried := plan.base
 	if plan.continues {
 		var err error
-		carried, err = normalizeReplayBaseline(worktreePath, plan.priorState, snapshot, logger)
+		carried, err = git.normalizeReplayBaseline(worktreePath, plan.priorState, snapshot, logger)
 		if err != nil {
 			return replayResult{}, err
 		}
@@ -1793,29 +1919,32 @@ func replayUserState(worktreePath string, plan taskBranchPlan, snapshot string, 
 	}
 	// Nothing new since the state this checkout already carries. On a follow-up
 	// turn that is the ordinary case: the user commented, they did not edit.
-	if _, err := runGit(worktreePath, "diff", "--quiet", carried, snapshot); err == nil {
+	if _, err := git.runGit(worktreePath, "diff", "--quiet", carried, snapshot); err == nil {
 		return replayResult{}, nil
 	}
 
 	// A commit whose parent is the carried state and whose tree is the user's
 	// current one. Its parent is what git uses as the merge base, and that is
 	// the entire point: it is not reachable any other way.
-	args := append(commitIdentityArgs(worktreePath), "commit-tree", snapshot+"^{tree}", "-p", carried,
+	args := append(git.commitIdentityArgs(worktreePath), "commit-tree", snapshot+"^{tree}", "-p", carried,
 		"-m", "multica: local directory edits to replay")
-	increment, err := runGitTrimmed(worktreePath, args...)
+	increment, err := git.runGitTrimmed(worktreePath, args...)
 	if err != nil || increment == "" {
 		return replayResult{}, fmt.Errorf("execenv: could not describe your local edits for replay into the task worktree: %w", err)
 	}
 
-	out, pickErr := runGit(worktreePath, "cherry-pick", "--no-commit", increment)
+	out, pickErr := git.runGit(worktreePath, "cherry-pick", "--no-commit", increment)
 	if pickErr == nil {
 		return replayResult{}, nil
 	}
-	conflicts, listErr := unmergedPaths(worktreePath)
+	if git.ctx.Err() != nil {
+		return replayResult{}, pickErr
+	}
+	conflicts, listErr := git.unmergedPaths(worktreePath)
 	if listErr != nil || len(conflicts) == 0 {
 		// Not a conflict, so the replay failed for a reason the agent cannot
 		// resolve. Fail closed rather than start on a half-applied tree.
-		abortCherryPick(worktreePath, logger)
+		git.abortCherryPick(worktreePath, logger)
 		return replayResult{}, fmt.Errorf("execenv: could not replay your local edits into the task worktree "+
 			"(the agent would have seen a different tree than you have): %s: %w", strings.TrimSpace(out), pickErr)
 	}
@@ -1824,7 +1953,7 @@ func replayUserState(worktreePath string, plan taskBranchPlan, snapshot string, 
 		// increment's own parent, so there is nothing for git to disagree with.
 		// If it ever happens the tree is not one the user would recognise, and
 		// the old fail-closed rule is the right one.
-		abortCherryPick(worktreePath, logger)
+		git.abortCherryPick(worktreePath, logger)
 		return replayResult{}, fmt.Errorf("execenv: could not replay your local edits onto a fresh task worktree: %s: %w",
 			strings.TrimSpace(out), pickErr)
 	}
@@ -1833,7 +1962,7 @@ func replayUserState(worktreePath string, plan taskBranchPlan, snapshot string, 
 	// ordinary conflicted worktree it can resolve with `git status` / `git add`,
 	// not a cherry-pick it is expected to conclude with a command it never
 	// started.
-	if out, quitErr := runGit(worktreePath, "cherry-pick", "--quit"); quitErr != nil && logger != nil {
+	if out, quitErr := git.runGit(worktreePath, "cherry-pick", "--quit"); quitErr != nil && logger != nil {
 		logger.Warn("execenv: could not clear the cherry-pick state after a conflicting replay (non-fatal)",
 			"path", worktreePath, "output", strings.TrimSpace(out), "error", quitErr)
 	}
@@ -1848,12 +1977,12 @@ func replayUserState(worktreePath string, plan taskBranchPlan, snapshot string, 
 // HEAD before calculating its incremental change. Writes are limited to Git
 // objects and disposable scratch files; neither live checkout/index nor the task
 // branch or its record is moved.
-func normalizeReplayBaseline(worktreePath, priorState, snapshot string, logger *slog.Logger) (string, error) {
+func (git localWorktreeGit) normalizeReplayBaseline(worktreePath, priorState, snapshot string, logger *slog.Logger) (string, error) {
 	// A record has two parents; its first is a snapshot or, after a conflict
 	// resolved without a commit, another record. Follow only that parent until
 	// the first one-parent commit: the actual snapshot, parented at local HEAD.
 	// Limit the result to that snapshot, not the repository's entire history.
-	previous, err := runGitTrimmed(worktreePath, "rev-list", "--first-parent", "--parents",
+	previous, err := git.runGitTrimmed(worktreePath, "rev-list", "--first-parent", "--parents",
 		"--min-parents=1", "--max-parents=1", "--max-count=1", priorState)
 	if err != nil {
 		return "", fmt.Errorf("execenv: could not read the previous local snapshot: %w", err)
@@ -1863,7 +1992,7 @@ func normalizeReplayBaseline(worktreePath, priorState, snapshot string, logger *
 		return "", errors.New("execenv: the previous local snapshot has no captured HEAD")
 	}
 	previousSnapshot, previousHead := fields[0], fields[1]
-	currentHead, err := runGitTrimmed(worktreePath, "rev-parse", "--verify", snapshot+"^1")
+	currentHead, err := git.runGitTrimmed(worktreePath, "rev-parse", "--verify", snapshot+"^1")
 	if err != nil {
 		return "", fmt.Errorf("execenv: could not read the current local snapshot's HEAD: %w", err)
 	}
@@ -1872,14 +2001,14 @@ func normalizeReplayBaseline(worktreePath, priorState, snapshot string, logger *
 	}
 	// With no previous WIP, transplanting it is the identity operation. This
 	// also avoids requiring merge-tree when a clean local directory advances.
-	if _, err := runGit(worktreePath, "diff", "--quiet", previousHead, previousSnapshot); err == nil {
+	if _, err := git.runGit(worktreePath, "diff", "--quiet", previousHead, previousSnapshot); err == nil {
 		return currentHead, nil
 	}
 
 	// Use the captured HEAD as an explicit base. A record's second parent is
 	// the agent checkpoint, which may already contain newer mainline commits;
 	// using Git's inferred merge base could then subtract the wrong changes.
-	merged, err := runGitStdout(worktreePath, "merge-tree", "--write-tree", "--name-only", "--messages", "-z",
+	merged, err := git.runGitStdout(worktreePath, "merge-tree", "--write-tree", "--name-only", "--messages", "-z",
 		"--merge-base="+previousHead, currentHead, previousSnapshot)
 	tree, _, hasTree := strings.Cut(merged, "\x00")
 	if err != nil {
@@ -1901,7 +2030,7 @@ func normalizeReplayBaseline(worktreePath, priorState, snapshot string, logger *
 				}
 				return currentHead, nil
 			}
-			tree, err = replaceConflictedSnapshotPaths(worktreePath, tree, currentHead, paths)
+			tree, err = git.replaceConflictedSnapshotPaths(worktreePath, tree, currentHead, paths)
 			if err != nil {
 				return "", err
 			}
@@ -1920,9 +2049,9 @@ func normalizeReplayBaseline(worktreePath, priorState, snapshot string, logger *
 	// The replay commit needs a commit parent, not just a tree. This object is
 	// only a comparison baseline: its committed HEAD changes never enter the
 	// task branch, which cherry-picks only baseline-to-current-snapshot edits.
-	args := append(commitIdentityArgs(worktreePath), "commit-tree", tree, "-p", currentHead,
+	args := append(git.commitIdentityArgs(worktreePath), "commit-tree", tree, "-p", currentHead,
 		"-m", "multica: previous local edits on the current HEAD")
-	baseline, err := runGitTrimmed(worktreePath, args...)
+	baseline, err := git.runGitTrimmed(worktreePath, args...)
 	if err != nil {
 		return "", fmt.Errorf("execenv: could not describe the normalized local snapshot: %w", err)
 	}
@@ -1970,7 +2099,7 @@ func mergeTreeConflictPaths(output string) ([]string, error) {
 // replaceConflictedSnapshotPaths edits only a private index beside the task
 // worktree. Resetting explicit literal paths handles additions, deletions,
 // renames and file/directory conflicts without touching either live index.
-func replaceConflictedSnapshotPaths(worktreePath, tree, currentHead string, paths []string) (string, error) {
+func (git localWorktreeGit) replaceConflictedSnapshotPaths(worktreePath, tree, currentHead string, paths []string) (string, error) {
 	if len(paths) == 0 {
 		return "", errors.New("execenv: no conflicted snapshot paths to replace")
 	}
@@ -1980,7 +2109,7 @@ func replaceConflictedSnapshotPaths(worktreePath, tree, currentHead string, path
 	}
 	defer os.RemoveAll(dir)
 	env := []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index"), "GIT_LITERAL_PATHSPECS=1"}
-	if out, err := runGitEnv(worktreePath, env, "read-tree", tree); err != nil {
+	if out, err := git.runGitEnv(worktreePath, env, "read-tree", tree); err != nil {
 		return "", fmt.Errorf("execenv: seed private normalization index: %s: %w", strings.TrimSpace(out), err)
 	}
 	pathFile := filepath.Join(dir, "paths")
@@ -1989,10 +2118,10 @@ func replaceConflictedSnapshotPaths(worktreePath, tree, currentHead string, path
 	}
 	// The nonempty pathspec file selects reset's index-only form. Using a file
 	// avoids command-length limits and preserves whitespace in repository names.
-	if out, err := runGitEnv(worktreePath, env, "reset", currentHead, "--pathspec-from-file="+pathFile, "--pathspec-file-nul"); err != nil {
+	if out, err := git.runGitEnv(worktreePath, env, "reset", currentHead, "--pathspec-from-file="+pathFile, "--pathspec-file-nul"); err != nil {
 		return "", fmt.Errorf("execenv: replace conflicted snapshot paths: %s: %w", strings.TrimSpace(out), err)
 	}
-	normalized, err := runGitTrimmedEnv(worktreePath, env, "write-tree")
+	normalized, err := git.runGitTrimmedEnv(worktreePath, env, "write-tree")
 	if err != nil {
 		return "", fmt.Errorf("execenv: write normalized local snapshot: %w", err)
 	}
@@ -2393,7 +2522,11 @@ func headAttachedTo(worktreePath, branch string) bool {
 
 // unmergedPaths lists the files git considers unresolved in a worktree.
 func unmergedPaths(worktreePath string) ([]string, error) {
-	out, err := runGitStdout(worktreePath, "diff", "--name-only", "--diff-filter=U", "-z")
+	return (localWorktreeGit{}).unmergedPaths(worktreePath)
+}
+
+func (git localWorktreeGit) unmergedPaths(worktreePath string) ([]string, error) {
+	out, err := git.runGitStdout(worktreePath, "diff", "--name-only", "--diff-filter=U", "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -2409,9 +2542,9 @@ func unmergedPaths(worktreePath string) ([]string, error) {
 // abortCherryPick returns the worktree to the branch tip. Used only where the
 // conflict is not something the agent can act on; the ordinary conflict path
 // deliberately leaves the worktree as git left it.
-func abortCherryPick(worktreePath string, logger *slog.Logger) {
+func (git localWorktreeGit) abortCherryPick(worktreePath string, logger *slog.Logger) {
 	for _, args := range [][]string{{"cherry-pick", "--quit"}, {"reset", "--hard", "HEAD"}, {"clean", "-fdq"}} {
-		if out, err := runGit(worktreePath, args...); err != nil && logger != nil {
+		if out, err := git.runGit(worktreePath, args...); err != nil && logger != nil {
 			logger.Warn("execenv: could not restore the task worktree after a failed replay",
 				"path", worktreePath, "command", args[0], "output", strings.TrimSpace(out), "error", err)
 		}
@@ -2444,10 +2577,14 @@ func readUserStateRef(gitRoot, branch string) (string, error) {
 // branch carries a commit of ours, and Finalize records the tip it actually
 // delivered.
 func (w *LocalWorktree) recordState(checkpoint string, logger *slog.Logger) error {
+	return w.recordStateWithGit(localWorktreeGit{}, checkpoint, logger)
+}
+
+func (w *LocalWorktree) recordStateWithGit(git localWorktreeGit, checkpoint string, logger *slog.Logger) error {
 	if w == nil || !w.tracksState || w.Branch == "" || w.userState == "" {
 		return nil
 	}
-	if _, err := writeBranchRecord(w.GitRoot, w.Branch, w.userState, checkpoint, w.owner); err != nil {
+	if _, err := git.writeBranchRecord(w.GitRoot, w.Branch, w.userState, checkpoint, w.owner); err != nil {
 		return err
 	}
 	if logger != nil {
@@ -2665,20 +2802,12 @@ func runGitEnv(dir string, extraEnv []string, args ...string) (string, error) {
 // diagnostic line can't be mistaken for the value (`rev-parse` output, a
 // config value, a stash sha).
 func runGitTrimmed(dir string, args ...string) (string, error) {
-	out, err := runGitStdout(dir, args...)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(out), nil
+	return (localWorktreeGit{}).runGitTrimmed(dir, args...)
 }
 
 // runGitTrimmedEnv is runGitTrimmed with extra environment entries.
 func runGitTrimmedEnv(dir string, extraEnv []string, args ...string) (string, error) {
-	out, err := runGitEnv(dir, extraEnv, args...)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", strings.TrimSpace(out), err)
-	}
-	return strings.TrimSpace(out), nil
+	return (localWorktreeGit{}).runGitTrimmedEnv(dir, extraEnv, args...)
 }
 
 // runGitStdout is runGitTrimmed without the trimming, for output where

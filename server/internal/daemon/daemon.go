@@ -6724,7 +6724,7 @@ func taskRunFailureReason(err error) string {
 		return taskfailure.ReasonRuntimeCLITimeout.String()
 	}
 	// Everything else that failed while building or re-opening the execution
-	// environment. Last of the structural branches: the four sentinels above
+	// environment. Last of the structural branches: the specific sentinels above
 	// each name a cause the daemon already recognises on its own (task
 	// identity, the prepare budget, skill downloads, the local runtime CLI)
 	// and stay the better label. What is left is the rest of preparation on

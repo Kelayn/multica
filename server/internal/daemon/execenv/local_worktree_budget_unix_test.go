@@ -133,3 +133,103 @@ exec /bin/sleep 180
 		})
 	}
 }
+
+func TestIsolatedWorktreeBaselineDeadline(t *testing.T) {
+	testWorktreeBaselineDeadline(t, preparationHelperTestCommand(), 0)
+}
+
+// Run against a side-build of the actual multica binary. The default suite
+// covers the same deadline and rollback without a multi-minute checkout.
+func TestIsolatedWorktreeBaselineDeadlineWallClock(t *testing.T) {
+	bin := os.Getenv("MULTICA_WORKTREE_PREPARE_PROBE")
+	if bin == "" {
+		t.Skip("set MULTICA_WORKTREE_PREPARE_PROBE to a multica side-build")
+	}
+	testWorktreeBaselineDeadline(t, []string{bin, PreparationHelperArg}, 127*time.Second)
+}
+
+func testWorktreeBaselineDeadline(t *testing.T, command []string, checkoutDelay time.Duration) {
+	t.Helper()
+	repo := newTestRepo(t)
+	root := t.TempDir()
+	hooks := filepath.Join(repo, ".git", "hooks")
+	if err := os.MkdirAll(hooks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "config", "core.hooksPath", hooks)
+	t.Setenv("WORKTREE_ROLLBACK_FIXTURE", root)
+	checkoutHook := filepath.Join(hooks, "post-checkout")
+	baselineHook := filepath.Join(hooks, "post-commit")
+	if err := os.WriteFile(checkoutHook, []byte(fmt.Sprintf(`#!/bin/sh
+touch "$WORKTREE_ROLLBACK_FIXTURE/checkout-start"
+sleep %d
+`, checkoutDelay/time.Second)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(baselineHook, []byte(`#!/bin/sh
+pwd -P > "$WORKTREE_ROLLBACK_FIXTURE/worktree"
+printf '%s\n' "$$" > "$WORKTREE_ROLLBACK_FIXTURE/baseline-pid"
+printf 'SECRET=private-value %s\n' "$PWD" >&2
+exec /bin/sleep 120
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	params := PrepareParams{
+		WorkspacesRoot: filepath.Join(root, "workspaces"),
+		WorkspaceID:    testBranchOwner.WorkspaceID, AgentName: "J", Provider: "claude",
+		TaskID: "11112222-3333-4444-5555-666677778888", IssueIdentifier: "TEST-1",
+		LocalWorktree: &LocalWorktreeParams{LocalPath: repo},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), checkoutDelay+35*time.Second)
+	defer cancel()
+	start := time.Now()
+	env, err := PrepareIsolated(ctx, command, params, worktreeTestLogger())
+	elapsed := time.Since(start)
+	wtPath := strings.TrimSpace(readFile(t, filepath.Join(root, "worktree")))
+	if _, err := os.Lstat(wtPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("task checkout remains after baseline deadline: %v", err)
+	}
+	if worktrees := gitRun(t, repo, "worktree", "list", "--porcelain"); strings.Count(worktrees, "worktree ") != 1 {
+		t.Error("task worktree remains registered after baseline deadline")
+	}
+	if env != nil || !errors.Is(err, ErrWorktreePrepareTimeout) || !strings.Contains(err.Error(), "baseline commit") ||
+		strings.Contains(err.Error(), "private-value") || strings.Contains(err.Error(), wtPath) {
+		t.Errorf("PrepareIsolated did not return a safe baseline timeout: %v", err)
+	}
+
+	pidFile := filepath.Join(root, "baseline-pid")
+	pid := strings.TrimSpace(readFile(t, pidFile))
+	if status, _ := exec.Command("ps", "-o", "stat=", "-p", pid).Output(); len(status) > 0 &&
+		!strings.HasPrefix(strings.TrimSpace(string(status)), "Z") {
+		t.Errorf("baseline hook %s is still running: %s", pid, status)
+	}
+	checkout, err := os.Stat(filepath.Join(root, "checkout-start"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := os.Stat(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkoutTime := baseline.ModTime().Sub(checkout.ModTime())
+	if checkoutDelay > 0 && checkoutTime <= 2*time.Minute {
+		t.Fatalf("checkout took %s; want more than 2m", checkoutTime)
+	}
+	t.Logf("checkout-to-baseline %s, prepare timeout after %s", checkoutTime.Round(time.Millisecond), elapsed.Round(time.Millisecond))
+
+	for _, hook := range []string{checkoutHook, baselineHook} {
+		if err := os.Remove(hook); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retryCtx, stop := context.WithTimeout(context.Background(), 90*time.Second)
+	defer stop()
+	env, err = PrepareIsolated(retryCtx, command, params, worktreeTestLogger())
+	if err != nil || env == nil || env.LocalWorktree == nil {
+		t.Fatalf("retry with the same task: %v", err)
+	}
+	env.LocalWorktree.Discard(worktreeTestLogger())
+	env.ReleaseLock()
+	t.Log("same-task retry acquired the repo and task locks")
+}
