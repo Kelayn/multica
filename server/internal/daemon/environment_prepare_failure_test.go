@@ -98,6 +98,10 @@ func TestTaskRunFailureReasonPrefersSpecificPreparationSentinels(t *testing.T) {
 				fmt.Errorf("%w: download skill: connection refused", errSkillBundleUnavailable))),
 			want: taskfailure.ReasonSkillBundleUnavailable.String(),
 		},
+		"worktree checkout budget exhausted": {
+			err:  asEnvironmentSetupFailure(fmt.Errorf("git worktree add: %w", execenv.ErrWorktreePrepareTimeout)),
+			want: taskfailure.ReasonTimeout.String(),
+		},
 		"prepare budget exhausted": {
 			err:  fmt.Errorf("%w after 5m0s", errTaskPrepareTimeout),
 			want: taskfailure.ReasonTimeout.String(),

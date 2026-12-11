@@ -4,6 +4,7 @@
 package execenv
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -452,6 +453,10 @@ func readablePathSegment(label, fallback, id string) string {
 // The workdir starts empty (no repo checkouts). The agent checks out repos
 // on demand via `multica repo checkout <url>`.
 func Prepare(params PrepareParams, logger *slog.Logger) (*Environment, error) {
+	return prepare(context.Background(), params, logger)
+}
+
+func prepare(ctx context.Context, params PrepareParams, logger *slog.Logger) (*Environment, error) {
 	if params.WorkspacesRoot == "" {
 		return nil, fmt.Errorf("execenv: workspaces root is required")
 	}
@@ -575,7 +580,7 @@ func Prepare(params PrepareParams, logger *slog.Logger) (*Environment, error) {
 		wtParams.WorkspaceID = params.WorkspaceID
 		wtParams.AgentID = params.Task.AgentID
 		var err error
-		localWorktree, err = PrepareLocalWorktree(wtParams, logger)
+		localWorktree, err = prepareLocalWorktree(ctx, wtParams, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -789,6 +794,9 @@ func Prepare(params PrepareParams, logger *slog.Logger) (*Environment, error) {
 		env.OpenclawIncludeRoot = result.IncludeRoot
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("execenv: finish preparing local worktree environment: %w", worktreePrepareCause(err))
+	}
 	logger.Info("execenv: prepared env", "root", envRoot, "repos_available", len(params.Task.Repos))
 	prepareSucceeded = true
 	lockClaimed = false // ownership of any lock passes to the Environment

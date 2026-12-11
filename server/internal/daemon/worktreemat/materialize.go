@@ -243,6 +243,11 @@ func Materialize(ctx context.Context, opts MaterializeOptions) (MaterializeResul
 // symlinks or Windows directory junctions are unlinked, never touching regular
 // files or directories or following link targets.
 func UnlinkMaterializedLinks(worktreeDir string) (int, error) {
+	return UnlinkMaterializedLinksContext(context.Background(), worktreeDir)
+}
+
+// UnlinkMaterializedLinksContext bounds the manifest lookup during prepare rollback.
+func UnlinkMaterializedLinksContext(ctx context.Context, worktreeDir string) (int, error) {
 	if worktreeDir == "" {
 		return 0, nil
 	}
@@ -268,7 +273,7 @@ func UnlinkMaterializedLinks(worktreeDir string) (int, error) {
 
 	// Read manifest stored in gitDir so links are cleaned even if worktree.toml
 	// was modified or removed during the task.
-	manifestPath := resolveLinksManifestPath(context.Background(), absRoot)
+	manifestPath := resolveLinksManifestPath(ctx, absRoot)
 	if manifestPath != "" {
 		if data, readErr := os.ReadFile(manifestPath); readErr == nil {
 			var m linksManifest
@@ -289,6 +294,9 @@ func UnlinkMaterializedLinks(worktreeDir string) (int, error) {
 	unlinked := 0
 	var firstErr error
 	for _, rel := range candidates {
+		if err := ctx.Err(); err != nil {
+			return unlinked, err
+		}
 		target := filepath.Join(absRoot, filepath.FromSlash(rel))
 		// Verify no intermediate parent directory is a symlink escaping root.
 		if !pathInsideRootWithoutLinkTraversal(absRoot, rel) {
