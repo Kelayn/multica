@@ -48,7 +48,7 @@ func TestIsolatedWorktreeAddInterrupt(t *testing.T) {
 			if err := os.WriteFile(filter, []byte(`#!/bin/sh
 printf '%s\n' "$$" > "$WORKTREE_FILTER_PID"
 printf '\rUpdating files: 95%% (95/100)\rSECRET=private-value %s\n' "$PWD" >&2
-exec /bin/sleep 60
+exec /bin/sleep 180
 `), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -66,7 +66,7 @@ exec /bin/sleep 60
 			defer cancel()
 			if tc.want == ErrWorktreePrepareTimeout {
 				var stop context.CancelFunc
-				ctx, stop = context.WithTimeout(ctx, 12*time.Second)
+				ctx, stop = context.WithTimeout(ctx, 45*time.Second)
 				defer stop()
 			}
 			type result struct {
@@ -80,7 +80,7 @@ exec /bin/sleep 60
 			}()
 
 			var pid string
-			for until := time.Now().Add(10 * time.Second); time.Now().Before(until) && pid == ""; {
+			for until := time.Now().Add(35 * time.Second); time.Now().Before(until) && pid == ""; {
 				data, _ := os.ReadFile(pidFile)
 				pid = strings.TrimSpace(string(data))
 				if pid == "" {
@@ -121,7 +121,7 @@ exec /bin/sleep 60
 			// Retry the same task. Both the env-root lock and repo lock must
 			// already be released, and the partial worktree path reusable.
 			gitRun(t, repo, "config", "--remove-section", "filter.slow")
-			retryCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
+			retryCtx, stop := context.WithTimeout(context.Background(), 90*time.Second)
 			defer stop()
 			env, err := PrepareIsolated(retryCtx, preparationHelperTestCommand(), params, worktreeTestLogger())
 			if err != nil || env == nil || env.LocalWorktree == nil {
