@@ -23,12 +23,15 @@ const (
 	preparationActionPrepare = "prepare"
 	preparationActionReuse   = "reuse"
 	preparationWaitDelay     = 2 * time.Second
+	worktreeCleanupWindow    = 6 * time.Second
 )
 
 type preparationRequest struct {
-	Action  string         `json:"action"`
-	Prepare *PrepareParams `json:"prepare,omitempty"`
-	Reuse   *ReuseParams   `json:"reuse,omitempty"`
+	Action           string         `json:"action"`
+	Prepare          *PrepareParams `json:"prepare,omitempty"`
+	Reuse            *ReuseParams   `json:"reuse,omitempty"`
+	CancelWorktree   bool           `json:"cancel_worktree,omitempty"`
+	WorktreeDeadline *time.Time     `json:"worktree_deadline,omitempty"`
 }
 
 // preparationOpenclawGatewayPin is the private helper-protocol view of an
@@ -48,9 +51,11 @@ type preparationReuseParams struct {
 }
 
 type preparationRequestPayload struct {
-	Action  string                    `json:"action"`
-	Prepare *preparationPrepareParams `json:"prepare,omitempty"`
-	Reuse   *preparationReuseParams   `json:"reuse,omitempty"`
+	Action           string                    `json:"action"`
+	Prepare          *preparationPrepareParams `json:"prepare,omitempty"`
+	Reuse            *preparationReuseParams   `json:"reuse,omitempty"`
+	CancelWorktree   bool                      `json:"cancel_worktree,omitempty"`
+	WorktreeDeadline *time.Time                `json:"worktree_deadline,omitempty"`
 }
 
 type preparationResponse struct {
@@ -68,6 +73,24 @@ type preparationResponse struct {
 // preparationErrorKindOpenclawCLITimeout marks a helper failure caused by the
 // local openclaw CLI missing its deadline (ErrOpenclawCLITimeout).
 const preparationErrorKindOpenclawCLITimeout = "openclaw_cli_timeout"
+
+// ErrWorktreePrepareTimeout identifies a local worktree prepare deadline on
+// both sides of the helper protocol.
+var ErrWorktreePrepareTimeout = fmt.Errorf("local worktree prepare budget exhausted: %w", context.DeadlineExceeded)
+
+var errWorktreePrepareCanceled = fmt.Errorf("local worktree prepare canceled: %w", context.Canceled)
+
+func worktreePrepareCause(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ErrWorktreePrepareTimeout
+	}
+	return errWorktreePrepareCanceled
+}
+
+const (
+	preparationErrorKindDeadline = "worktree_prepare_deadline"
+	preparationErrorKindCanceled = "worktree_prepare_canceled"
+)
 
 // preparationKindError re-attaches a sentinel to an error that crossed the
 // helper boundary as text, so the daemon's classifier sees the same
@@ -87,6 +110,12 @@ func preparationErrorKind(err error) string {
 	if errors.Is(err, ErrOpenclawCLITimeout) {
 		return preparationErrorKindOpenclawCLITimeout
 	}
+	if errors.Is(err, ErrWorktreePrepareTimeout) {
+		return preparationErrorKindDeadline
+	}
+	if errors.Is(err, errWorktreePrepareCanceled) {
+		return preparationErrorKindCanceled
+	}
 	return ""
 }
 
@@ -97,6 +126,10 @@ func rehydratePreparationError(message, kind string) error {
 	switch kind {
 	case preparationErrorKindOpenclawCLITimeout:
 		return &preparationKindError{msg: message, kind: ErrOpenclawCLITimeout}
+	case preparationErrorKindDeadline:
+		return &preparationKindError{msg: message, kind: ErrWorktreePrepareTimeout}
+	case preparationErrorKindCanceled:
+		return &preparationKindError{msg: message, kind: errWorktreePrepareCanceled}
 	default:
 		return errors.New(message)
 	}
@@ -128,6 +161,15 @@ func runPreparationProcess(ctx context.Context, command []string, request prepar
 	}
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
+	}
+	if request.Prepare != nil && request.Prepare.LocalWorktree != nil {
+		request.CancelWorktree = true
+		if deadline, ok := ctx.Deadline(); ok {
+			// Reserve part of the remaining budget to stop the Git tree,
+			// clean up under the repo lock, and report the original failure.
+			deadline = deadline.Add(-min(worktreeCleanupWindow, time.Until(deadline)/2))
+			request.WorktreeDeadline = &deadline
+		}
 	}
 	payload, err := marshalPreparationRequest(request)
 	if err != nil {
@@ -167,8 +209,10 @@ func runPreparationProcess(ctx context.Context, command []string, request prepar
 	writeDone := make(chan error, 1)
 	go func() {
 		_, writeErr := stdin.Write(payload)
-		closeErr := stdin.Close()
-		writeDone <- errors.Join(writeErr, closeErr)
+		if !request.CancelWorktree || writeErr != nil {
+			writeErr = errors.Join(writeErr, stdin.Close())
+		}
+		writeDone <- writeErr
 	}()
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- cmd.Wait() }()
@@ -177,8 +221,26 @@ func runPreparationProcess(ctx context.Context, command []string, request prepar
 	select {
 	case err = <-waitDone:
 	case <-ctx.Done():
-		stopErr = controller.stop(cmd)
-		err = <-waitDone
+		if request.CancelWorktree {
+			// Closing stdin cancels the worktree helper cooperatively.
+			// Keep the hard stop for an old binary or a stuck helper.
+			_ = stdin.Close()
+			grace := worktreeCleanupWindow
+			if deadline, ok := ctx.Deadline(); ok {
+				grace = min(grace, time.Until(deadline))
+			}
+			timer := time.NewTimer(grace)
+			defer timer.Stop()
+			select {
+			case err = <-waitDone:
+			case <-timer.C:
+				stopErr = controller.stop(cmd)
+				err = <-waitDone
+			}
+		} else {
+			stopErr = controller.stop(cmd)
+			err = <-waitDone
+		}
 	}
 	writeErr := <-writeDone
 	finishErr := controller.finish()
@@ -188,6 +250,11 @@ func runPreparationProcess(ctx context.Context, command []string, request prepar
 	// The context cause is the daemon's stable failure contract. Prefer it over
 	// the platform-specific process exit text ("signal: killed", exit 1, ...).
 	if ctx.Err() != nil {
+		var response preparationResponse
+		if request.CancelWorktree && json.Unmarshal(stdout.Bytes(), &response) == nil &&
+			(response.ErrorKind == preparationErrorKindDeadline || response.ErrorKind == preparationErrorKindCanceled) {
+			return nil, fmt.Errorf("%w: %w", context.Cause(ctx), rehydratePreparationError(response.Error, response.ErrorKind))
+		}
 		return nil, context.Cause(ctx)
 	}
 	if err != nil {
@@ -220,7 +287,7 @@ func runPreparationProcess(ctx context.Context, command []string, request prepar
 // this trusted local process boundary; ordinary json.Marshal calls on the
 // public type remain redacted.
 func marshalPreparationRequest(request preparationRequest) ([]byte, error) {
-	payload := preparationRequestPayload{Action: request.Action}
+	payload := preparationRequestPayload{Action: request.Action, CancelWorktree: request.CancelWorktree, WorktreeDeadline: request.WorktreeDeadline}
 	if request.Prepare != nil {
 		payload.Prepare = &preparationPrepareParams{
 			PrepareParams:   request.Prepare,
@@ -277,7 +344,24 @@ func RunPreparationHelper(in io.Reader, out io.Writer, logger *slog.Logger) erro
 		if request.Prepare == nil || request.Reuse != nil {
 			return errors.New("invalid prepare request")
 		}
-		env, err := Prepare(*request.Prepare, logger)
+		ctx := context.Background()
+		if request.WorktreeDeadline != nil {
+			worktreeCtx, cancel := context.WithDeadline(ctx, *request.WorktreeDeadline)
+			defer cancel()
+			ctx = worktreeCtx
+		}
+		if request.CancelWorktree {
+			worktreeCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			ctx = worktreeCtx
+			go func() {
+				// Older parents close stdin after the request, so only watch
+				// it when the parent opted into this protocol.
+				_, _ = io.Copy(io.Discard, in)
+				cancel()
+			}()
+		}
+		env, err := prepare(ctx, *request.Prepare, logger)
 		response.Environment = env
 		if err != nil {
 			response.Error = err.Error()

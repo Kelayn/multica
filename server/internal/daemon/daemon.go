@@ -6703,7 +6703,7 @@ func taskRunFailureReason(err error) string {
 	if errors.Is(err, errInvalidTaskIdentity) {
 		return taskfailure.ReasonInvalidTaskIdentity.String()
 	}
-	if errors.Is(err, errTaskPrepareTimeout) {
+	if errors.Is(err, errTaskPrepareTimeout) || errors.Is(err, execenv.ErrWorktreePrepareTimeout) {
 		return taskfailure.ReasonTimeout.String()
 	}
 	// Checked after the prepare deadline: when the whole prepare budget ran
@@ -8715,7 +8715,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	prepareComplete := false
 	defer func() {
 		cancelPrepare()
-		if prepareComplete || returnErr == nil || errors.Is(returnErr, errStartClaimRejected) || !errors.Is(context.Cause(prepareCtx), errTaskPrepareTimeout) {
+		if prepareComplete || returnErr == nil || errors.Is(returnErr, execenv.ErrWorktreePrepareTimeout) || errors.Is(returnErr, errStartClaimRejected) || !errors.Is(context.Cause(prepareCtx), errTaskPrepareTimeout) {
 			return
 		}
 		// Collapse every deadline shape (context deadline, HTTP cancellation,

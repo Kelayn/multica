@@ -12,12 +12,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/multica-ai/multica/server/internal/daemon/worktreemat"
+	"github.com/multica-ai/multica/server/pkg/redact"
 )
 
 // Local worktree mode gives every task on a local_directory resource its own
@@ -49,10 +51,8 @@ const (
 	// repo path must stay under MAX_PATH for tools that predate long paths.
 	localWorktreeDirName = "worktree"
 
-	// gitTimeout bounds every git invocation this file makes. These are all
-	// local-only operations (no network), so a slow one means a wedged index
-	// lock rather than a slow remote; failing the task beats hanging a daemon
-	// slot forever.
+	// gitTimeout bounds ordinary local Git calls. Worktree checkout in an
+	// isolated prepare uses the caller's remaining budget instead.
 	gitTimeout = 2 * time.Minute
 
 	// maxUntrackedFiles / maxUntrackedBytes bound the untracked content a task
@@ -322,6 +322,10 @@ type LocalWorktreeOutcome struct {
 // snapshot is built in a private index inside the task's env root, which leaves
 // their index, their files and their refs exactly as they were.
 func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*LocalWorktree, error) {
+	return prepareLocalWorktree(context.Background(), params, logger)
+}
+
+func prepareLocalWorktree(ctx context.Context, params LocalWorktreeParams, logger *slog.Logger) (*LocalWorktree, error) {
 	if params.LocalPath == "" {
 		return nil, errors.New("execenv: local worktree requires a local path")
 	}
@@ -375,7 +379,9 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 		// Prepare wipes and recreates envRoot, so an existing worktree path
 		// means a stale registration in the user's repo pointing here. Remove
 		// both rather than failing the task.
-		removeLocalWorktreeDir(gitRoot, worktreePath, logger)
+		if err := removeLocalWorktreeDir(gitRoot, worktreePath, logger); err != nil {
+			return nil, fmt.Errorf("execenv: remove stale local worktree: %w", err)
+		}
 	}
 
 	// Self-heal registrations orphaned by a crashed daemon: their env roots are
@@ -416,7 +422,7 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 	}
 
 	plan := resolveTaskBranch(gitRoot, params, headSHA, logger)
-	actualBranch, createdBranch, err := addLocalWorktree(gitRoot, worktreePath, plan, params.TaskID)
+	actualBranch, createdBranch, err := addLocalWorktree(ctx, gitRoot, worktreePath, plan, params.TaskID)
 	if err != nil {
 		return nil, err
 	}
@@ -533,7 +539,7 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 	// or `.worktreeinclude`) from the user's gitRoot using CoW or controlled
 	// shared links. Runs after the baseline commit so only gitignored paths are
 	// populated and git status stays clean.
-	if matRes, matErr := worktreemat.Materialize(context.Background(), worktreemat.MaterializeOptions{
+	if matRes, matErr := worktreemat.Materialize(ctx, worktreemat.MaterializeOptions{
 		WorktreeDir:     worktreePath,
 		CowSourceDir:    gitRoot,
 		SharedSourceDir: gitRoot,
@@ -546,6 +552,11 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 			"linked", len(matRes.Linked),
 			"budget_exceeded", len(matRes.BudgetExceeded),
 		)
+	}
+
+	if err := ctx.Err(); err != nil {
+		rollback()
+		return nil, fmt.Errorf("execenv: finish preparing local worktree: %w", worktreePrepareCause(err))
 	}
 
 	if logger != nil {
@@ -1598,7 +1609,32 @@ func branchOwnedBy(gitRoot, branch string, owner branchOwner, logger *slog.Logge
 // git allows one worktree per branch, and refusing to run is worse than
 // delivering onto a task-scoped branch. It forks from the same base, so the
 // sibling still stands on the conversation's latest work.
-func addLocalWorktree(gitRoot, worktreePath string, plan taskBranchPlan, taskID string) (string, bool, error) {
+func addLocalWorktree(ctx context.Context, gitRoot, worktreePath string, plan taskBranchPlan, taskID string) (string, bool, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, gitTimeout)
+		defer cancel()
+	}
+	runAdd := func(args ...string) (string, error) {
+		out, err := runWorktreeGit(ctx, gitRoot, args...)
+		if ctx.Err() == nil {
+			return out, err
+		}
+		// Git can leave an "initializing" registration when killed. Target
+		// this task's path, even if the checkout never created its .git file.
+		// Preserve branch refs: an interrupted -B may have used an existing
+		// branch, and a newly created ref alone does not prove ownership.
+		interrupted := worktreeAddInterrupted(out, ctx.Err())
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, cleanupErr := runWorktreeGit(cleanupCtx, gitRoot, "worktree", "remove", "--force", "--force", worktreePath); cleanupErr != nil {
+			// Git may have already removed its registration itself.
+			if _, statErr := os.Lstat(worktreePath); !errors.Is(statErr, os.ErrNotExist) {
+				return "", fmt.Errorf("%w (could not remove the partial checkout)", interrupted)
+			}
+		}
+		return "", interrupted
+	}
 	var args []string
 	switch {
 	case plan.continues:
@@ -1610,12 +1646,12 @@ func addLocalWorktree(gitRoot, worktreePath string, plan taskBranchPlan, taskID 
 	default:
 		args = []string{"worktree", "add", "-b", plan.name, worktreePath, plan.base}
 	}
-	out, err := runGit(gitRoot, args...)
+	out, err := runAdd(args...)
 	if err == nil {
 		return plan.name, !plan.continues, nil
 	}
 	if !branchUnavailable(out) {
-		return "", false, fmt.Errorf("execenv: git worktree add: %s: %w", strings.TrimSpace(out), err)
+		return "", false, worktreeAddError(gitRoot, worktreePath, out, err)
 	}
 	// The fallback name can itself be taken — by this same task. The
 	// conversation fallback is deterministic (<branch>-<task key>) and the
@@ -1636,7 +1672,7 @@ func addLocalWorktree(gitRoot, worktreePath string, plan taskBranchPlan, taskID 
 		case i > 1:
 			name = fmt.Sprintf("%s-%d-%d", alt, stamp, i)
 		}
-		out, err = runGit(gitRoot, "worktree", "add", "-b", name, worktreePath, plan.base)
+		out, err = runAdd("worktree", "add", "-b", name, worktreePath, plan.base)
 		if err == nil {
 			return name, true, nil
 		}
@@ -1644,7 +1680,56 @@ func addLocalWorktree(gitRoot, worktreePath string, plan taskBranchPlan, taskID 
 			break
 		}
 	}
-	return "", false, fmt.Errorf("execenv: git worktree add: %s: %w", strings.TrimSpace(out), err)
+	return "", false, worktreeAddError(gitRoot, worktreePath, out, err)
+}
+
+func worktreeAddError(gitRoot, worktreePath, output string, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if output == "" {
+		return fmt.Errorf("execenv: git worktree add: %w", err)
+	}
+	detail := strings.NewReplacer(worktreePath, "<worktree>", gitRoot, "<repository>").Replace(strings.TrimSpace(output))
+	return fmt.Errorf("execenv: git worktree add: %s: %w", redact.Text(detail), err)
+}
+
+// Report only Git's numeric checkout progress. Hooks and filters can print
+// filenames, credentials, or arbitrary user data to either output stream.
+var checkoutProgress = regexp.MustCompile(`(?:^|[\r\n])((?:Updating|Checking out) files:[ \t]*[0-9]{1,3}% \([0-9]+/[0-9]+\))`)
+
+func worktreeAddInterrupted(output string, err error) error {
+	detail := ""
+	if progress := checkoutProgress.FindAllStringSubmatch(output, -1); len(progress) > 0 {
+		detail = " (" + progress[len(progress)-1][1] + ")"
+	}
+	return fmt.Errorf("execenv: git worktree add: %w%s", worktreePrepareCause(err), detail)
+}
+
+// runWorktreeGit owns the checkout subprocess tree, including Git's reset,
+// hooks and filters. Wait for termination before touching the partial checkout.
+func runWorktreeGit(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	controller, err := newPreparationProcessController(cmd)
+	if err != nil {
+		return "", err
+	}
+	defer controller.close()
+	cmd.Cancel = func() error { return controller.stop(cmd) }
+	cmd.WaitDelay = time.Second
+	var output strings.Builder
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	if err := controller.attach(cmd); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return output.String(), errors.Join(err, controller.finish())
+	}
+	err = cmd.Wait()
+	return output.String(), errors.Join(err, controller.finish())
 }
 
 // maxFallbackBranchAttempts caps how many fallback names addLocalWorktree tries
