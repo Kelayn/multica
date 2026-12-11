@@ -36,7 +36,7 @@ func TestIsolatedWorktreeAddInterrupt(t *testing.T) {
 			// initializing lock. The filter deliberately emits private data
 			// next to numeric progress to exercise the diagnostic boundary.
 			attrs := filepath.Join(repo, ".gitattributes")
-			if err := os.WriteFile(attrs, []byte("*.txt filter=slow\n"), 0o600); err != nil {
+			if err := os.WriteFile(attrs, []byte("probe.txt filter=slow\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(repo, "probe.txt"), []byte("probe\n"), 0o600); err != nil {
@@ -53,6 +53,7 @@ exec /bin/sleep 180
 				t.Fatal(err)
 			}
 			gitRun(t, repo, "config", "filter.slow.smudge", fmt.Sprintf("%q", filter))
+			gitRun(t, repo, "config", "filter.slow.clean", "cat")
 			gitRun(t, repo, "config", "filter.slow.required", "true")
 			pidFile := filepath.Join(root, "filter.pid")
 
