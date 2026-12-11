@@ -1851,7 +1851,13 @@ func runWorktreeGitCommand(ctx context.Context, dir string, env []string, stdout
 		_ = cmd.Wait()
 		return output.String(), errors.Join(err, controller.finish())
 	}
-	err = errors.Join(cmd.Wait(), controller.finish())
+	err = cmd.Wait()
+	if err != nil || ctx.Err() != nil {
+		// Wait may observe Git exiting before CommandContext invokes Cancel.
+		// Stop any hook or filter still in its process group before rollback.
+		err = errors.Join(err, controller.stop(cmd))
+	}
+	err = errors.Join(err, controller.finish())
 	if detail := strings.TrimSpace(stderr.String()); err != nil && detail != "" {
 		err = fmt.Errorf("%s: %w", detail, err)
 	}
